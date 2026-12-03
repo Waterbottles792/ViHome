@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "VTOP: Can I Miss + Biometric",
+  "version": "0.2",
+  "description": "Adds a 'Look' column (classes you can miss / must attend to stay >=75%) to VTOP's Attendance and Home pages.",
+  "content_scripts": [
+    {
+      "matches": ["https://vtopcc.vit.ac.in/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
