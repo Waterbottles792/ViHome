@@ -1,94 +1,90 @@
-// VTOP "Can I Miss" + Biometric — content script (same logic as the userscript).
+// VTOP Home: auto-fill a color-coded "Look" (miss/attend to stay >=75%) column.
+// Fetches attendance in the background, so no need to open the Attendance page.
 (function () {
   'use strict';
 
-  const TARGET = 0.75;                      // 75% attendance rule
-  const CACHE_KEY = 'vtopLookCache';        // {CODE: {a, t}} in sessionStorage
+  const TARGET = 0.75;
 
-  // ---- pure math --------------------------------------------------------
-  const canMiss    = (a, t) => Math.floor(a / TARGET - t);          // keep >=75%
-  const needAttend = (a, t) => Math.ceil((TARGET * t - a) / (1 - TARGET)); // reach 75%
-
+  // ---- attendance math ----
+  const canMiss    = (a, t) => Math.floor(a / TARGET - t);
+  const needAttend = (a, t) => Math.ceil((TARGET * t - a) / (1 - TARGET));
   function lookCell(a, t) {
-    if (!t) return { text: '—', bg: '#bbb' };
+    if (a == null || t == null || !t) return { text: '—', bg: '#999' };
     const pct = (100 * a) / t;
-    if (pct >= 75) return { text: `Can miss ${canMiss(a, t)}`, bg: '#2e7d32' };      // green
-    return { text: `Attend ${needAttend(a, t)}`, bg: pct > 74 ? '#ef6c00' : '#c62828' }; // orange / red
+    if (pct >= 75) return { text: `Can miss ${canMiss(a, t)}`, bg: '#2e7d32' };
+    return { text: `Attend ${needAttend(a, t)}`, bg: pct > 74 ? '#ef6c00' : '#c62828' };
   }
 
-  // Find [attended,total] in a row's integers by matching the shown percentage,
-  // so we don't depend on exact column order.
-  function findAT(ints, pct) {
-    let best = null;
-    for (const a of ints) for (const t of ints)
-      if (t > 0 && a <= t && Math.abs((100 * a) / t - pct) <= 0.5)
-        if (!best || t > best[1]) best = [a, t];
-    return best;
-  }
+  // ---- parsers (node-tested) ----
+  const codeOf   = (s) => (s.match(/\b[A-Z]{2,4}\d{3,4}[A-Z]?\b/) || [''])[0];
+  const typeOf   = (s) => (s.match(/'([A-Z]+)'\s*\)/) || ['', ''])[1];
+  const num      = (s) => { s = (s || '').trim(); return s === '-' || s === '' ? null : parseInt(s, 10); };
+  const cellType = (row) => { for (const td of row.querySelectorAll('td')) { const t = td.textContent.trim(); if (/^(ELA|ETH|TH|LO|SS)$/.test(t)) return t; } return ''; };
 
-  const CODE_RE = /\b[A-Z]{2,4}\d{3,4}[A-Z]?\b/;   // e.g. BCSE203E, BSTS302P
-  const codeOf = (txt) => (txt.match(CODE_RE) || [''])[0];
-  const intsOf = (txt) => (txt.match(/\b\d+\b/g) || []).map(Number);
-  const pctOf  = (txt) => { const m = txt.match(/\b\d{1,3}(?:\.\d+)?\b(?=\s*%?)/g);
-    const nums = (m || []).map(Number).filter(n => n <= 100); return nums.length ? nums[nums.length - 1] : null; };
-
-  const readCache  = () => { try { return JSON.parse(sessionStorage.getItem(CACHE_KEY)) || {}; } catch { return {}; } };
-  const writeCache = (o) => sessionStorage.setItem(CACHE_KEY, JSON.stringify(o));
-
-  const th = (t) => { const e = document.createElement('th'); e.textContent = t; e.style.verticalAlign = 'middle'; return e; };
-  function lookTd(look) {
-    const e = document.createElement('td');
-    e.textContent = look.text;
-    e.style.cssText = `background:${look.bg};color:#fff;font-weight:600;text-align:center;white-space:nowrap;`;
-    return e;
-  }
-
-  const done = (row) => row.querySelector('.vtopLook');
-
-  // ---- 1) ATTENDANCE PAGE: parse a,t per course, add Look col, cache -----
-  function enhanceAttendance() {
-    const cache = readCache();
-    let changed = false;
-    document.querySelectorAll('#b5-pagewrapper table, #page-wrapper table').forEach((table) => {
-      const rows = [...table.rows];
-      if (rows.length < 2) return;
-      const sample = rows.find(r => codeOf(r.textContent) && pctOf(r.textContent) !== null && intsOf(r.textContent).length >= 2);
-      if (!sample) return;
-
-      rows.forEach((row, i) => {
-        if (done(row)) return;
-        if (i === 0 || row.querySelector('th')) { const h = th('Look'); h.className = 'vtopLook'; row.appendChild(h); return; }
-        const code = codeOf(row.textContent);
-        const pct = pctOf(row.textContent);
-        const at = code && pct !== null ? findAT(intsOf(row.textContent), pct) : null;
-        const cell = at ? lookTd(lookCell(at[0], at[1])) : lookTd({ text: '—', bg: '#bbb' });
-        cell.classList.add('vtopLook');
-        row.appendChild(cell);
-        if (at) { cache[code] = { a: at[0], t: at[1] }; changed = true; }
-      });
+  // ---- request helper (rides your logged-in session) ----
+  const csrf   = () => (document.querySelector('input[name="_csrf"]') || {}).value || '';
+  const authId = () => (document.querySelector('#authorizedIDX') || {}).value || '';
+  async function post(path, extra) {
+    const body = new URLSearchParams({ ...extra, _csrf: csrf(), authorizedID: authId(), x: new Date().toUTCString() });
+    const res = await fetch('/vtop/' + path, {
+      method: 'POST', credentials: 'include',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'X-Requested-With': 'XMLHttpRequest' },
+      body,
     });
-    if (changed) writeCache(cache);
+    return new DOMParser().parseFromString(await res.text(), 'text/html');
   }
 
-  // ---- 2) HOME PAGE: inject Look col into the course table from cache ----
-  function enhanceHome() {
-    const cache = readCache();
+  // ---- data loads ----
+  async function getSemester() {
+    const doc = await post('academics/common/StudentAttendance', { verifyMenu: true, nocache: Date.now() });
+    const opt = [...doc.querySelectorAll('select option')].find(o => /^[A-Z]{2}\d{6,}$/.test(o.value));
+    return opt ? opt.value : null;
+  }
+
+  async function getAttendance(sem) {
+    const doc = await post('processViewStudentAttendance', { semesterSubId: sem });
+    const map = {};
+    doc.querySelectorAll('#AttendanceDetailDataTable tbody tr').forEach((tr) => {
+      const td = tr.querySelectorAll('td');
+      if (td.length < 8) return;
+      const code = codeOf(td[2].textContent);
+      const type = typeOf((tr.querySelector('a[onclick]') || {}).getAttribute?.('onclick') || '');
+      if (!code || !type) return;
+      map[code + '|' + type] = { a: num(td[5].textContent), t: num(td[6].textContent) };
+    });
+    return map;
+  }
+
+  let dataPromise = null;
+  function ensureData() {
+    if (!dataPromise) dataPromise = (async () => {
+      const sem = await getSemester();
+      return sem ? getAttendance(sem) : {};
+    })().catch((e) => { console.error('[vtop-helper]', e); return {}; });
+    return dataPromise;
+  }
+
+  // ---- render into the home course table ----
+  const thEl = (t) => { const e = document.createElement('th'); e.textContent = t; e.className = 'vtopX'; e.style.verticalAlign = 'middle'; return e; };
+  function lookTd(look) { const e = document.createElement('td'); e.className = 'vtopX'; e.textContent = look.text; e.style.cssText = `background:${look.bg};color:#fff;font-weight:600;text-align:center;white-space:nowrap;`; return e; }
+
+  function render(att) {
     document.querySelectorAll('.courseData table').forEach((table) => {
-      [...table.rows].forEach((row, i) => {
-        if (done(row)) return;
-        if (i === 0 || row.querySelector('th')) { const h = th('Look'); h.className = 'vtopLook'; row.appendChild(h); return; }
-        const rec = cache[codeOf(row.textContent)];
-        const cell = lookTd(rec ? lookCell(rec.a, rec.t) : { text: 'open Attendance', bg: '#777' });
-        cell.classList.add('vtopLook');
-        row.appendChild(cell);
+      [...table.rows].forEach((row) => {
+        if (row.querySelector('.vtopX')) return;
+        if (!row.querySelector('td')) { row.appendChild(thEl('Look')); return; } // header = no <td>
+        const rec = att[codeOf(row.textContent) + '|' + cellType(row)] || {};
+        row.appendChild(lookTd(lookCell(rec.a, rec.t)));
       });
     });
   }
 
-  // ---- 3) BIOMETRIC: placeholder until the per-date response is wired -----
-  // TODO: paste a day's biometric result HTML to wire parseBiometric + a column.
+  function tryRun() {
+    const table = document.querySelector('.courseData table');
+    if (!table || !table.querySelector('td')) return;   // wait for the course list to load; also limits us to the home page
+    ensureData().then(render);
+  }
 
-  const run = () => { try { enhanceAttendance(); enhanceHome(); } catch (e) { console.error('[vtop-helper]', e); } };
-  new MutationObserver(run).observe(document.body, { childList: true, subtree: true });
-  run();
+  new MutationObserver(tryRun).observe(document.body, { childList: true, subtree: true });
+  tryRun();
 })();
